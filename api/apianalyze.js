@@ -1,4 +1,4 @@
-// apianalyze.js - Backend สำหรับประมวลผล AI ผู้ช่วยนักบินอวกาศ (แยก Prompt ข่าวสารชัดเจน ไม่ซ้ำซ้อน)
+// apianalyze.js - Backend สำหรับประมวลผล AI ผู้ช่วยนักบินอวกาศ (รองรับความจำต่อเนื่อง 1 วัน และประหยัดโควต้า)
 
 // ฟังก์ชันดึงและกรองข่าวสารมหภาคจาก Finnhub API (ใช้ Endpoint /news?category=general เพื่อประหยัดโควต้า)
 async function fetchFilteredMacroNews(holdings, finnhubKey) {
@@ -51,7 +51,7 @@ export default async function handler(req, res) {
   }
 
   try {
-    const { action, portfolio, userMessage, customPrompt, fileContent, assetContext, newsTopic } = req.body;
+    const { action, portfolio, userMessage, customPrompt, fileContent, assetContext, newsTopic, messages } = req.body;
 
     const apiKey = process.env.GEMINI_API_KEY || process.env.API_KEY;
     const finnhubApiKey = process.env.FINNHUB_API_KEY; // ดึง Finnhub API Key จาก Environment Variable
@@ -156,7 +156,7 @@ export default async function handler(req, res) {
 3. รูปแบบหัวข้อ: พิมพ์เลขลำดับ จุด ตามด้วยชื่อหัวข้อ แล้วขึ้นบรรทัดใหม่ เช่น
    1. ภาพรวมพอร์ต
 4. ใต้หัวข้อ ให้แต่ละประเด็นขึ้นบรรทัดใหม่ และขึ้นต้นด้วย "- " ทุกบรรทัด
-   หนึ่งบรรทัดต่อหนึ่งประเด็น ห้ามเอาหลายประเด็นไว้ในบรรทัดเดียว
+   หนึ่งบรรทัดต่อหนึ่งประเด็น ห้ามเอาหลายประเด็นไว้ในบรรทัดเดียวกัน
 5. เว้นบรรทัดว่าง 1 บรรทัดระหว่างแต่ละหัวข้อ
 6. ประโยคสั้น กระชับ ไม่เกิน 2 บรรทัดต่อประเด็น
 7. เริ่มคำตอบด้วยบรรทัด "สรุปสั้นๆ:" ตามด้วย 1-2 ประโยคที่เป็นข้อสรุปสำคัญที่สุดก่อน
@@ -289,7 +289,29 @@ ${fileContextStr}
 คำสั่ง: ${contextPrompt}
     `.trim();
 
-    // 5. เรียกใช้งาน Gemini API (ใช้โมเดล gemini-3.5-flash-lite)
+    // 5. จัดเตรียมประวัติการสนทนา (จำกัดไม่เกิน 1 วัน หรือย้อนหลังไม่เกิน 15 ข้อความ เพื่อประหยัดโควตา)
+    let geminiContents = [];
+    const oneDayAgo = Date.now() - (24 * 60 * 60 * 1000);
+
+    if (Array.isArray(messages) && messages.length > 0) {
+      // กรองเฉพาะข้อความใน 1 วันล่าสุด และเอามาไม่เกิน 15 ข้อความล่าสุด
+      const filteredMessages = messages
+        .filter(m => !m.timestamp || m.timestamp >= oneDayAgo)
+        .slice(-15);
+
+      geminiContents = filteredMessages.map(m => ({
+        role: (m.role === 'assistant' || m.role === 'model') ? 'model' : 'user',
+        parts: [{ text: m.text || m.content || '' }]
+      }));
+    }
+
+    // เพิ่มข้อความล่าสุดของผู้ใช้ต่อท้ายประวัติ
+    geminiContents.push({
+      role: 'user',
+      parts: [{ text: fullUserPrompt }]
+    });
+
+    // 6. เรียกใช้งาน Gemini API (ใช้โมเดล gemini-3.5-flash-lite พร้อม systemInstruction)
     const modelName = 'gemini-3.5-flash-lite';
     const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
 
@@ -300,9 +322,10 @@ ${fileContextStr}
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        contents: [
-          { role: 'user', parts: [{ text: `${systemInstruction}\n\n${fullUserPrompt}` }] }
-        ],
+        systemInstruction: {
+          parts: [{ text: systemInstruction }]
+        },
+        contents: geminiContents,
         generationConfig: {
           temperature: 0.2,
           maxOutputTokens: 1500,
