@@ -42,18 +42,28 @@ export default async function handler(req, res) {
   return res.status(200).json({ results });
 }
 
+async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
+  const controller = new AbortController();
+  const id = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(id);
+  }
+}
+
 async function getPrice({ ticker, market }) {
   if (market === 'fx') return getFxRate();
-
-  if (!ticker) throw new Error('ไม่มีสัญลักษณ์ (ticker)');
-
-  if (market === 'th') return getThaiPrice(ticker);
-
-  if (market === 'crypto') return getFinnhubPrice(normalizeCrypto(ticker));
-
   if (market === 'gold') return getGoldPrice();
-  
-  return getFinnhubPrice(ticker.toUpperCase().trim());
+
+  const cleanTicker = typeof ticker === 'string' ? ticker.trim() : '';
+  if (!cleanTicker) throw new Error('ไม่มีสัญลักษณ์ (ticker)');
+
+  if (market === 'th') return getThaiPrice(cleanTicker);
+
+  if (market === 'crypto') return getFinnhubPrice(normalizeCrypto(cleanTicker));
+
+  return getFinnhubPrice(cleanTicker.toUpperCase());
 }
 
 // --- USD/THB exchange rate ---
@@ -61,7 +71,7 @@ async function getPrice({ ticker, market }) {
 // Falls back to Finnhub's forex quote if Frankfurter is unreachable and a Finnhub key is set.
 async function getFxRate() {
   try {
-    const r = await fetch('https://api.frankfurter.dev/v1/latest?base=USD&symbols=THB');
+    const r = await fetchWithTimeout('https://api.frankfurter.dev/v1/latest?base=USD&symbols=THB');
     if (r.ok) {
       const data = await r.json();
       const rate = data && data.rates && data.rates.THB;
@@ -75,7 +85,7 @@ async function getFxRate() {
   if (key) {
     try {
       const url = `https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent('OANDA:USD_THB')}&token=${key}`;
-      const r2 = await fetch(url);
+      const r2 = await fetchWithTimeout(url);
       if (r2.ok) {
         const data2 = await r2.json();
         if (data2 && typeof data2.c === 'number' && data2.c > 0) return data2.c;
@@ -93,7 +103,7 @@ async function getFinnhubPrice(symbol) {
   const key = process.env.FINNHUB_API_KEY;
   if (!key) throw new Error('ยังไม่ได้ตั้งค่า FINNHUB_API_KEY');
   const url = `https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent(symbol)}&token=${key}`;
-  const r = await fetch(url);
+  const r = await fetchWithTimeout(url);
   if (!r.ok) throw new Error(`Finnhub error (${r.status})`);
   const data = await r.json();
   if (!data || typeof data.c !== 'number' || data.c === 0) {
@@ -103,7 +113,7 @@ async function getFinnhubPrice(symbol) {
 }
 
 function normalizeCrypto(ticker) {
-  const t = ticker.toUpperCase();
+  const t = ticker.trim().toUpperCase();
   if (t.includes(':')) return t; // already fully qualified, e.g. BINANCE:BTCUSDT
   return `BINANCE:${t}USDT`;
 }
@@ -116,9 +126,10 @@ function normalizeCrypto(ticker) {
 // account with Settrade Open API access, swap this function out for a
 // call to Settrade's official market-data endpoint instead.
 async function getThaiPrice(ticker) {
-  const symbol = ticker.toUpperCase().endsWith('.BK') ? ticker.toUpperCase() : `${ticker.toUpperCase()}.BK`;
+  const clean = ticker.trim().toUpperCase();
+  const symbol = clean.endsWith('.BK') ? clean : `${clean}.BK`;
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}`;
-  const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+  const r = await fetchWithTimeout(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
   if (!r.ok) throw new Error(`Yahoo Finance error (${r.status})`);
   const data = await r.json();
   const price = data && data.chart && data.chart.result && data.chart.result[0]
@@ -133,7 +144,7 @@ async function getGoldPrice() {
   const url =
     `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}`;
 
-  const r = await fetch(url, {
+  const r = await fetchWithTimeout(url, {
     headers: {
       'User-Agent': 'Mozilla/5.0'
     }
