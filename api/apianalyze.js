@@ -51,7 +51,7 @@ export default async function handler(req, res) {
   }
 
   try {
-    const { action, portfolio, userMessage, customPrompt, fileContent, assetContext, newsTopic, messages } = req.body;
+    const { action, portfolio, userMessage, customPrompt, fileContent, fileData, assetContext, newsTopic, messages } = req.body || {};
 
     const apiKey = process.env.GEMINI_API_KEY || process.env.API_KEY;
     const finnhubApiKey = process.env.FINNHUB_API_KEY; // ดึง Finnhub API Key จาก Environment Variable
@@ -103,7 +103,11 @@ export default async function handler(req, res) {
     const top3PctSum = top3.reduce((s, h) => s + (h.pctOfTotal || 0), 0);
     const over20 = holdings.filter(h => (h.pctOfTotal || 0) > 20);
 
-    const currentMonthPrefix = new Date().toISOString().slice(0, 7);
+    const currentMonthPrefix = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Bangkok',
+      year: 'numeric',
+      month: '2-digit'
+    }).format(now).slice(0, 7);
     const tradeLogs = Array.isArray(snapshot.tradeLogs) ? snapshot.tradeLogs : [];
     const currentMonthTrades = tradeLogs.filter(l => l && l.date && l.date.startsWith(currentMonthPrefix));
     const buyTrades = currentMonthTrades.filter(l => l.action === 'buy');
@@ -296,20 +300,44 @@ ${fileContextStr}
     if (Array.isArray(messages) && messages.length > 0) {
       // กรองเฉพาะข้อความใน 1 วันล่าสุด และเอามาไม่เกิน 15 ข้อความล่าสุด
       const filteredMessages = messages
-        .filter(m => !m.timestamp || m.timestamp >= oneDayAgo)
+        .filter(m => m && (!m.timestamp || m.timestamp >= oneDayAgo))
         .slice(-15);
 
-      geminiContents = filteredMessages.map(m => ({
-        role: (m.role === 'assistant' || m.role === 'model') ? 'model' : 'user',
-        parts: [{ text: m.text || m.content || '' }]
-      }));
+      for (const m of filteredMessages) {
+        const text = (m.text || m.content || '').trim();
+        if (!text) continue;
+        const role = (m.role === 'assistant' || m.role === 'model' || m.sender === 'ai') ? 'model' : 'user';
+        // Gemini API requires contents to start with 'user' and alternate roles
+        if (geminiContents.length === 0 && role === 'model') continue;
+        const prev = geminiContents[geminiContents.length - 1];
+        if (prev && prev.role === role) {
+          prev.parts[0].text += `\n${text}`;
+        } else {
+          geminiContents.push({ role, parts: [{ text }] });
+        }
+      }
     }
 
-    // เพิ่มข้อความล่าสุดของผู้ใช้ต่อท้ายประวัติ
-    geminiContents.push({
-      role: 'user',
-      parts: [{ text: fullUserPrompt }]
-    });
+    // สร้าง parts ของข้อความล่าสุด (รองรับทั้งข้อความและไฟล์รูป/PDF)
+    const userParts = [{ text: fullUserPrompt }];
+    if (fileData && typeof fileData.data === 'string' && fileData.data && typeof fileData.mimeType === 'string') {
+      userParts.push({
+        inlineData: {
+          mimeType: fileData.mimeType,
+          data: fileData.data
+        }
+      });
+    }
+
+    const lastTurn = geminiContents[geminiContents.length - 1];
+    if (lastTurn && lastTurn.role === 'user') {
+      lastTurn.parts.push(...userParts);
+    } else {
+      geminiContents.push({
+        role: 'user',
+        parts: userParts
+      });
+    }
 
     // 6. เรียกใช้งาน Gemini API (ใช้โมเดล gemini-3.5-flash-lite พร้อม systemInstruction)
     const modelName = 'gemini-3.5-flash-lite';
@@ -318,24 +346,35 @@ ${fileContextStr}
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 20000);
 
-    const response = await fetch(geminiUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: {
-          parts: [{ text: systemInstruction }]
-        },
-        contents: geminiContents,
-        generationConfig: {
-          temperature: 0.2,
-          maxOutputTokens: 1500,
-        }
-      }),
-      signal: controller.signal
-    });
+    let data;
+    try {
+      const response = await fetch(geminiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [{ text: systemInstruction }]
+          },
+          contents: geminiContents,
+          generationConfig: {
+            temperature: 0.2,
+            maxOutputTokens: 1500,
+          }
+        }),
+        signal: controller.signal
+      });
 
-    clearTimeout(timeoutId);
-    const data = await response.json();
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '');
+        return res.status(200).json({
+          analysis: `⚠️ Google API HTTP ${response.status}: ${errText.slice(0, 200) || 'ไม่สามารถติดต่อ Gemini API ได้'}`
+        });
+      }
+
+      data = await response.json();
+    } finally {
+      clearTimeout(timeoutId);
+    }
 
     if (data.error) {
       return res.status(200).json({ 
